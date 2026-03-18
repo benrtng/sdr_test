@@ -1,0 +1,935 @@
+/******************************************************************************
+ *
+ * Copyright (C) 2018 Xilinx, Inc.  All rights reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+ * XILINX  BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF
+ * OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * Except as contained in this notice, the name of the Xilinx shall not be used
+ * in advertising or otherwise to promote the sale, use or other dealings in
+ * this Software without prior written authorization from Xilinx.
+ *
+ ******************************************************************************/
+/****************************************************************************/
+/**
+ *
+ * @file xrfdc_mts_example.c
+ *
+ * RFSoC MultiTile Sync Example test application
+ *
+ * This example calls the RFdc Multi-tile-sync (MTS) API with the
+ * following configuration:
+ * Tiles to Sync: DAC0, DAC1, ADC0, ADC1, ADC2, ADC3.
+ * <pre>
+ *
+ * MODIFICATION HISTORY:
+ *
+ * Ver   Who    Date     Changes
+ * ----- -----  -------- -----------------------------------------------------
+ * 3.1   jm     01/24/18 First release
+ * 5.0   sk     09/05/18 Rename XRFdc_MTS_RMW_DRP as XRFdc_ClrSetReg.
+ * 5 0   mus    08/18/18 Updated to remove xparameters.h dependency for linux
+ *                       platform.
+ *
+ * </pre>
+ *
+ *****************************************************************************/
+
+/***************************** Include Files ********************************/
+
+#include "xparameters.h"
+#include "rfsoc_cfg.h"
+#include "io_control.h"
+#include "platform_drivers.h"
+#include "intr_define.h"
+#include "INTR_IRQHandler.h"
+#include "xscugic.h"
+#include "intr_inital.h"
+#include "spi_ctrl.h"
+#include "xtime_l.h"
+#include "xrfdc.h"
+#include "xsdps.h"
+#include "xadc.h"
+#include "gps_read.h"
+#include "xuartps.h"
+/************************** Constant Definitions ****************************/
+
+/*
+ * The following constants map to the XPAR parameters created in the
+ * xparameters.h file. They are defined here such that a user can easily
+ * change all the needed parameters in one place.
+ */
+
+#define RFDC_DEVICE_ID 	XPAR_XRFDC_0_DEVICE_ID
+
+/**************************** Type Definitions ******************************/
+
+
+/***************** Macros (Inline Functions) Definitions ********************/
+
+
+/************************** Function Prototypes *****************************/
+
+/************************** Variable Definitions ****************************/
+uint32_t axi_lite_addr = XPAR_AXI_LITEV3_0_BASEADDR;
+extern spi_device lmk04828_spi,ad5683_spi;
+uint32_t sw_ver=0x00;
+fsm_status fsm=IDEL;
+extern int intr_irq_proc();
+extern XRFdc RFdcInstPtr;
+uint64_t FS_ADC[2] = { 4915.2e6, 4915.2e6 };
+uint64_t FS_DAC[2];
+uint16_t auxdac = 1600;
+uint32_t sample_rate[2] = { 122.88e6, 122.88e6 };
+uint32_t clock_1pps;
+uint16_t extern_pa = 0;
+uint32_t refclk_ext = 10e6;
+uint16_t temp_thd = 50;
+uint16_t div_vcxo;
+uint16_t div_ref;
+uint32_t refclk=122.88e6;
+uint32_t ref_ext_en = 2;
+uint32_t txatt[4] = { 76000, 76000, 76000, 76000};
+uint32_t rxgain[4] = { 0, 0, 0, 0};
+XUartPs GpsUart;
+/****************************************************************************/
+/**
+ *
+ * Main function that invokes the MTS example in this file.
+ *
+ * @param	None.
+ *
+ * @return
+ *		- XRFDC_SUCCESS if the example has completed successfully.
+ *		- XRFDC_FAILURE if the example has failed.
+ *
+ * @note		None.
+ *
+ *****************************************************************************/
+int main(void)
+{
+
+	int Status;
+	printf("**************************************************\n");
+	printf("*******IQX8400 XDMA SPLIT CH4 begin MOD V3!!!!********\n");
+	printf("**************************************************\n");
+	printf("Please wait...\n");
+	platform_init();
+	gpio_set_value(TRX_SW, 1);
+	gpio_set_value(FDDTDD_SW, 1);
+	gpio_set_value(TRX_SW2, 1);
+	gpio_set_value(FDDTDD_SW2, 1);
+	gpio_set_value(LMK_RESET, 0);
+	gpio_set_value(TCXO_SW, 0);
+	mdelay(500);
+
+	/*
+	 * GPS UART setup: Try 115200 first (saved from previous boot).
+	 * Only run full config sequence if GPS is unconfigured (factory 9600).
+	 */
+	XUartPs_Config *UartConfig = XUartPs_LookupConfig(XPAR_PSU_UART_1_DEVICE_ID);
+	XUartPs_CfgInitialize(&GpsUart, UartConfig, UartConfig->BaseAddress);
+	XUartPs_SetBaudRate(&GpsUart, 115200);
+
+	{
+		u32 base = GpsUart.Config.BaseAddress;
+		int i;
+		uint8_t diag_buf[512];
+
+		/* Flush stale data, then wait for fresh UBX frames */
+		{ uint8_t _fb[256]; while (XUartPs_Recv(&GpsUart, _fb, sizeof(_fb)) > 0); }
+		mdelay(1500);
+		int diag_n = XUartPs_Recv(&GpsUart, diag_buf, sizeof(diag_buf));
+		int ubx_count = 0;
+		for (i = 0; i < diag_n - 1; i++)
+			if (diag_buf[i] == 0xB5 && diag_buf[i+1] == 0x62) ubx_count++;
+
+		if (ubx_count > 0) {
+			printf("GPS: already configured at 115200 (%d bytes, %d UBX frames), skipping setup\n",
+					diag_n, ubx_count);
+		} else {
+			/*
+			 * No UBX at 115200 — GPS is at factory 9600, do full config.
+			 * The PL hardware GPS parser (uart_gps_pl) has a UART
+			 * receiver hardcoded for 115200 baud. The u-blox factory default is 9600.
+			 * We must:
+			 *   1. Init PS UART1 at 9600 (GPS default)
+			 *   2. Send CFG-PRT at 9600 to switch GPS to 115200 + enable UBX output
+			 *   3. Switch PS UART1 to 115200
+			 *   4. Send CFG-MSG to enable periodic NAV-PVT (what the PL parser needs)
+			 *   5. Save config to flash
+			 */
+			printf("GPS: no UBX at 115200, configuring from factory defaults...\n");
+
+			/* CFG-PRT command: 115200 baud, UBX+NMEA output */
+			uint8_t cfg_prt_115200[] = {
+				0xB5, 0x62, 0x06, 0x00, 0x14, 0x00,
+				0x01, 0x00, 0x00, 0x00, 0xD0, 0x08, 0x00, 0x00,
+				0x00, 0xC2, 0x01, 0x00,  /* baudRate = 115200 */
+				0x07, 0x00,              /* inProtoMask: UBX+NMEA+RTCM */
+				0x03, 0x00,              /* outProtoMask: UBX+NMEA */
+				0x00, 0x00, 0x00, 0x00,
+				0xC0, 0x7E               /* checksum */
+			};
+			/* CFG-MSG: enable NAV-PVT at 1Hz on UART1 */
+			uint8_t cfg_msg_pvt[] = {
+				0xB5, 0x62, 0x06, 0x01, 0x08, 0x00,
+				0x01, 0x07, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+				0x18, 0xE1
+			};
+			/* CFG-CFG: save to flash */
+			uint8_t cfg_save[] = {
+				0xB5, 0x62, 0x06, 0x09, 0x0D, 0x00,
+				0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00,
+				0x00, 0x00, 0x00, 0x00, 0x17, 0x31, 0xBF
+			};
+
+			/* Send CFG-PRT at 9600 to switch GPS to 115200 */
+			XUartPs_SetBaudRate(&GpsUart, 9600);
+			{ uint8_t _fb[256]; while (XUartPs_Recv(&GpsUart, _fb, sizeof(_fb)) > 0); }
+			for (i = 0; i < (int)sizeof(cfg_prt_115200); i++)
+				XUartPs_SendByte(base, cfg_prt_115200[i]);
+			mdelay(100);
+
+			/* Switch PS UART1 to 115200 to match GPS */
+			XUartPs_SetBaudRate(&GpsUart, 115200);
+			mdelay(100);
+			{ uint8_t _fb[256]; while (XUartPs_Recv(&GpsUart, _fb, sizeof(_fb)) > 0); }
+
+			/* Enable NAV-PVT at 1Hz */
+			for (i = 0; i < (int)sizeof(cfg_msg_pvt); i++)
+				XUartPs_SendByte(base, cfg_msg_pvt[i]);
+			mdelay(200);
+
+			/*
+			 * Golden config: CFG-NAV5, CFG-ITFM, CFG-GNSS.
+			 * Only needed on factory-fresh boards. These persist in flash
+			 * across reboots. CFG-GNSS triggers a GNSS engine restart,
+			 * so we must NOT send it on every boot (causes fix loss).
+			 */
+			uint8_t cfg_nav5_f[] = {
+				0xB5, 0x62, 0x06, 0x24, 0x24, 0x00,
+				0xFF, 0xFF, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
+				0x10, 0x27, 0x00, 0x00, 0x05, 0x00, 0xFA, 0x00,
+				0xFA, 0x00, 0x64, 0x00, 0x5E, 0x01, 0x00, 0x3C,
+				0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+				0x00, 0x00, 0x00, 0x00,
+				0x7E, 0x3C
+			};
+			uint8_t cfg_itfm_f[] = {
+				0xB5, 0x62, 0x06, 0x39, 0x08, 0x00,
+				0xF3, 0xAC, 0x62, 0x2D, 0x1E, 0x03, 0x00, 0x00,
+				0x96, 0x05
+			};
+			uint8_t cfg_gnss_f[] = {
+				0xB5, 0x62, 0x06, 0x3E, 0x3C, 0x00,
+				0x00, 0x20, 0x20, 0x07,
+				0x00, 0x08, 0x10, 0x00, 0x01, 0x00, 0x01, 0x01,  /* GPS     */
+				0x01, 0x01, 0x03, 0x00, 0x01, 0x00, 0x01, 0x01,  /* SBAS    */
+				0x02, 0x04, 0x08, 0x00, 0x00, 0x00, 0x01, 0x01,  /* Galileo */
+				0x03, 0x08, 0x10, 0x00, 0x00, 0x00, 0x01, 0x01,  /* BeiDou  */
+				0x04, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x03,  /* IMES    */
+				0x05, 0x00, 0x03, 0x00, 0x01, 0x00, 0x01, 0x05,  /* QZSS    */
+				0x06, 0x08, 0x0E, 0x00, 0x01, 0x00, 0x01, 0x01,  /* GLONASS */
+				0x55, 0x2F
+			};
+			for (i = 0; i < (int)sizeof(cfg_nav5_f); i++)
+				XUartPs_SendByte(base, cfg_nav5_f[i]);
+			mdelay(100);
+			for (i = 0; i < (int)sizeof(cfg_itfm_f); i++)
+				XUartPs_SendByte(base, cfg_itfm_f[i]);
+			mdelay(100);
+			for (i = 0; i < (int)sizeof(cfg_gnss_f); i++)
+				XUartPs_SendByte(base, cfg_gnss_f[i]);
+			mdelay(250);
+			printf("GPS: factory golden config sent (CFG-NAV5/ITFM/GNSS)\n");
+
+			/* Save all config to GPS flash */
+			for (i = 0; i < (int)sizeof(cfg_save); i++)
+				XUartPs_SendByte(base, cfg_save[i]);
+			mdelay(500);
+			{ uint8_t _fb[256]; while (XUartPs_Recv(&GpsUart, _fb, sizeof(_fb)) > 0); }
+
+			/* Verify */
+			mdelay(1500);
+			diag_n = XUartPs_Recv(&GpsUart, diag_buf, sizeof(diag_buf));
+			ubx_count = 0;
+			for (i = 0; i < diag_n - 1; i++)
+				if (diag_buf[i] == 0xB5 && diag_buf[i+1] == 0x62) ubx_count++;
+			printf("GPS: %d bytes at 115200, %d UBX frames — %s\n", diag_n, ubx_count,
+					ubx_count > 0 ? "OK" : "WARNING: no UBX detected, PL parser may not work");
+		}
+
+		/*
+		 * Restore almanac/ephemeris from flash (UBX-UPD-SOS, cmd=1).
+		 * The save (cmd=0) runs after each successful fix (see below).
+		 * Without this restore, the GPS ignores saved data and does a
+		 * blind cold start every boot.  With it, the GPS gets a warm
+		 * start (~1-5s with valid data, or graceful fallback to cold
+		 * start if the backup is stale/empty).
+		 */
+		/* UPD-SOS restore disabled — backup contains stale 2015 data */
+#if 0
+		{
+			uint8_t upd_sos_restore[] = {
+				0xB5, 0x62, 0x09, 0x14, 0x04, 0x00,
+				0x01, 0x00, 0x00, 0x00,  /* cmd=1: restore from backup */
+				0x22, 0xF0
+			};
+			for (i = 0; i < (int)sizeof(upd_sos_restore); i++)
+				XUartPs_SendByte(base, upd_sos_restore[i]);
+			mdelay(500);
+			{ uint8_t _fb[256]; while (XUartPs_Recv(&GpsUart, _fb, sizeof(_fb)) > 0); }
+			printf("GPS: restore almanac/ephemeris from flash (UPD-SOS)\n");
+		}
+#endif
+
+		/*
+		 * UPD-SOS clear + cold restart: flush stale 2015-era backup data.
+		 * Disabled 2026-03-10: stale data already flushed (cleared twice).
+		 * Keeping this enabled forces a full cold start every boot (~120s TTFF),
+		 * which exceeds the 60s pre-RFSoC window. Re-enable only if 2015 dates
+		 * return after a fresh UPD-SOS save cycle.
+		 */
+#if 0
+		{
+			uint8_t upd_sos_clear[] = {
+				0xB5, 0x62, 0x09, 0x14, 0x04, 0x00,
+				0x01, 0x00, 0x00, 0x00,  /* cmd=1: clear backup from flash */
+				0x22, 0xF0
+			};
+			for (i = 0; i < (int)sizeof(upd_sos_clear); i++)
+				XUartPs_SendByte(base, upd_sos_clear[i]);
+			mdelay(500);
+			{ uint8_t _fb[256]; while (XUartPs_Recv(&GpsUart, _fb, sizeof(_fb)) > 0); }
+			printf("GPS: cleared stale backup from flash (UPD-SOS clear)\n");
+		}
+		{
+			uint8_t cfg_rst_cold[] = {
+				0xB5, 0x62, 0x06, 0x04, 0x04, 0x00,
+				0xFF, 0xFF,              /* navBbrMask=0xFFFF: cold start */
+				0x02, 0x00,              /* resetMode=2: controlled SW reset, GNSS only */
+				0x0E, 0x61
+			};
+			for (i = 0; i < (int)sizeof(cfg_rst_cold); i++)
+				XUartPs_SendByte(base, cfg_rst_cold[i]);
+			mdelay(2000);
+			{ uint8_t _fb[256]; while (XUartPs_Recv(&GpsUart, _fb, sizeof(_fb)) > 0); }
+			printf("GPS: cold restart (flushed stale nav data)\n");
+		}
+#endif
+
+		/*
+		 * Time assistance (MGA-INI-TIME_UTC): give the GPS approximate
+		 * current time so it can do an aided cold start instead of a
+		 * blind search of all satellites/frequencies.
+		 *
+		 * The Zynq has no RTC, so we use __DATE__/__TIME__ (compile time)
+		 * as an approximation.  tAccS=3600 (1 hour) covers the gap bet
+		 * ween
+		 * compile time and actual boot.  This turns a ~12 min blind cold
+		 * start into a ~30-60s aided start.
+		 */
+		{
+			/* Parse __DATE__ ("Mar  5 2026") and __TIME__ ("14:30:00") */
+			const char *date_str = __DATE__;  /* "Mmm dd yyyy" */
+			const char *time_str = __TIME__;  /* "hh:mm:ss" */
+			const char *months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+			int mon = 1, day_v = 0, year_v = 0, hr = 0, mn = 0, sc = 0;
+
+			/* Month */
+			for (int m = 0; m < 12; m++) {
+				if (date_str[0] == months[m*3] &&
+				    date_str[1] == months[m*3+1] &&
+				    date_str[2] == months[m*3+2]) {
+					mon = m + 1;
+					break;
+				}
+			}
+			/* Day (may have leading space) */
+			day_v = (date_str[4] == ' ' ? 0 : (date_str[4] - '0') * 10)
+			        + (date_str[5] - '0');
+			/* Year */
+			year_v = (date_str[7]-'0')*1000 + (date_str[8]-'0')*100
+			       + (date_str[9]-'0')*10   + (date_str[10]-'0');
+			/* Time */
+			hr = (time_str[0]-'0')*10 + (time_str[1]-'0');
+			mn = (time_str[3]-'0')*10 + (time_str[4]-'0');
+			sc = (time_str[6]-'0')*10 + (time_str[7]-'0');
+
+			/* UBX-MGA-INI-TIME_UTC (class=0x13, id=0x40, 24-byte payload) */
+			uint8_t mga_time[24] = {
+				0x10,                        /* type: UTC time */
+				0x00,                        /* version */
+				0x00,                        /* ref: none */
+				0x80,                        /* leapSecs: unknown */
+				(uint8_t)(year_v & 0xFF),    /* year LE low */
+				(uint8_t)(year_v >> 8),      /* year LE high */
+				(uint8_t)mon,                /* month */
+				(uint8_t)day_v,              /* day */
+				(uint8_t)hr,                 /* hour */
+				(uint8_t)mn,                 /* minute */
+				(uint8_t)sc,                 /* second */
+				0x00,                        /* reserved */
+				0x00, 0x00, 0x00, 0x00,      /* ns */
+				0x10, 0x0E,                  /* tAccS=3600 (0x0E10) LE */
+				0x00, 0x00,                  /* reserved */
+				0x00, 0x00, 0x00, 0x00,      /* tAccNs */
+			};
+
+			/* Build frame with checksum */
+			uint8_t hdr[6] = {0xB5, 0x62, 0x13, 0x40, 0x18, 0x00};
+			uint8_t ck_a = 0, ck_b = 0;
+			for (i = 2; i < 6; i++) { ck_a += hdr[i]; ck_b += ck_a; }
+			for (i = 0; i < 24; i++) { ck_a += mga_time[i]; ck_b += ck_a; }
+
+			for (i = 0; i < 6; i++)
+				XUartPs_SendByte(base, hdr[i]);
+			for (i = 0; i < 24; i++)
+				XUartPs_SendByte(base, mga_time[i]);
+			XUartPs_SendByte(base, ck_a);
+			XUartPs_SendByte(base, ck_b);
+			mdelay(100);
+
+			printf("GPS: sent MGA-INI-TIME_UTC (%04d-%02d-%02d %02d:%02d:%02d, acc=3600s)\n",
+					year_v, mon, day_v, hr, mn, sc);
+		}
+
+		/*
+		 * Position assistance (MGA-INI-POS_LLH): known approximate location.
+		 * Combined with time assist, this lets the GPS predict which satellites
+		 * are visible and at what Doppler shift, dramatically reducing TTFF.
+		 * Hardcoded to Tel Aviv area (32.095°N, 34.793°E, ~200m).
+		 * posAcc=1000m — generous enough for any nearby location.
+		 */
+		{
+			uint8_t mga_pos[] = {
+				0xB5, 0x62, 0x13, 0x40, 0x14, 0x00,
+				0x01,                   /* type: LLH position */
+				0x00,                   /* version */
+				0x00, 0x00,             /* reserved */
+				0xF0, 0x4E, 0x21, 0x13, /* lat: 32.095° (320950000 * 1e-7) */
+				0x90, 0xFD, 0xBC, 0x14, /* lon: 34.793° (347930000 * 1e-7) */
+				0x20, 0x4E, 0x00, 0x00, /* alt: 200m (20000 cm) */
+				0xA0, 0x86, 0x01, 0x00, /* posAcc: 1000m (100000 cm) */
+				0xCC, 0x8C              /* checksum */
+			};
+			for (i = 0; i < (int)sizeof(mga_pos); i++)
+				XUartPs_SendByte(base, mga_pos[i]);
+			mdelay(100);
+			printf("GPS: sent MGA-INI-POS_LLH (32.095N, 34.793E, 200m, acc=1000m)\n");
+		}
+
+		/*
+		 * Every-boot config: CFG-ANT (antenna power), CFG-NAV5, CFG-ITFM,
+		 * then a warm restart (CFG-RST) so MGA time assist takes effect.
+		 *
+		 * CFG-GNSS moved to factory-only path — it triggers a full GNSS
+		 * engine reconfigure/restart that causes ~18s fix dropout.
+		 * The warm restart (navBbrMask=0x0001) is lighter: it restarts
+		 * the nav engine but preserves almanac data.
+		 */
+
+		/* CFG-ANT: flags=0x001B (svcs+scd+recovery+ocd), pins=0xB9F0 (PIO16) */
+		uint8_t cfg_ant[] = {
+			0xB5, 0x62, 0x06, 0x13, 0x04, 0x00,
+			0x1B, 0x00, 0xF0, 0xB9,
+			0xE1, 0xD2
+		};
+		/* CFG-NAV5: dynModel=Portable(0), fixMode=Auto3D */
+		uint8_t cfg_nav5[] = {
+			0xB5, 0x62, 0x06, 0x24, 0x24, 0x00,
+			0xFF, 0xFF, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
+			0x10, 0x27, 0x00, 0x00, 0x05, 0x00, 0xFA, 0x00,
+			0xFA, 0x00, 0x64, 0x00, 0x5E, 0x01, 0x00, 0x3C,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00,
+			0x7E, 0x3C
+		};
+		/* CFG-ITFM: custom jamming config */
+		uint8_t cfg_itfm[] = {
+			0xB5, 0x62, 0x06, 0x39, 0x08, 0x00,
+			0xF3, 0xAC, 0x62, 0x2D, 0x1E, 0x03, 0x00, 0x00,
+			0x96, 0x05
+		};
+		/*
+		 * No restart needed: MGA-INI-TIME_UTC takes effect immediately,
+		 * and CFG-ANT/NAV5/ITFM are applied without restarting the GNSS
+		 * engine. A warm restart (navBbrMask=0x0001) was here before but
+		 * it cleared ephemeris restored from UPD-SOS, forcing the GPS to
+		 * re-download ephemeris (18-30s+) and causing 0-sat timeouts.
+		 */
+
+		/* Send configs */
+		for (i = 0; i < (int)sizeof(cfg_ant); i++)
+			XUartPs_SendByte(base, cfg_ant[i]);
+		mdelay(100);
+		for (i = 0; i < (int)sizeof(cfg_nav5); i++)
+			XUartPs_SendByte(base, cfg_nav5[i]);
+		mdelay(100);
+		for (i = 0; i < (int)sizeof(cfg_itfm); i++)
+			XUartPs_SendByte(base, cfg_itfm[i]);
+		mdelay(100);
+
+		/* Save all config to GPS flash */
+		{
+			uint8_t cfg_save[] = {
+				0xB5, 0x62, 0x06, 0x09, 0x0D, 0x00,
+				0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00,
+				0x00, 0x00, 0x00, 0x00, 0x17, 0x31, 0xBF
+			};
+			for (i = 0; i < (int)sizeof(cfg_save); i++)
+				XUartPs_SendByte(base, cfg_save[i]);
+			mdelay(500);
+		}
+		{ uint8_t _fb[256]; while (XUartPs_Recv(&GpsUart, _fb, sizeof(_fb)) > 0); }
+		printf("GPS: CFG-ANT/NAV5/ITFM sent, saved to flash (no restart)\n");
+
+		/* Second MGA send removed — only needed when CFG-GNSS (above)
+		 * restarts GNSS and clears the first MGA. On normal boots
+		 * (UPD-SOS clear + cold restart disabled), the first MGA suffices. */
+	}
+
+	/*
+	 * Pre-RFSoC GPS acquisition: wait for fix before RFSoC clocks start.
+	 *
+	 * The RFSoC ADC (4.9152 GHz) and reference clocks (122.88 MHz)
+	 * generate harmonics that land in the GPS L1 band (1575.42 MHz)
+	 * at ~52 dB, masquerading as satellites and preventing fix.
+	 * By acquiring the fix now — before main_rf() starts the clocks —
+	 * the GPS operates in a clean RF environment.
+	 *
+	 * After fix, we save config (including almanac/ephemeris) to flash
+	 * so future boots can do warm starts even with interference.
+	 */
+	/*
+	 * Diagnostic: poll MON-HW to check antenna power and jamming status.
+	 * Must be done before acquisition loop (sending UBX during acquisition
+	 * disrupts the PL parser's NAV-PVT stream).
+	 */
+	{
+		u32 base = GpsUart.Config.BaseAddress;
+		uint8_t mon_hw_poll[] = {0xB5, 0x62, 0x0A, 0x09, 0x00, 0x00, 0x13, 0x43};
+		uint8_t resp[512];
+		int resp_n = 0, found = 0;
+
+		/* Flush, then send MON-HW poll */
+		{ uint8_t _fb[256]; while (XUartPs_Recv(&GpsUart, _fb, sizeof(_fb)) > 0); }
+		for (int j = 0; j < (int)sizeof(mon_hw_poll); j++)
+			XUartPs_SendByte(base, mon_hw_poll[j]);
+
+		/*
+		 * Read in a tight loop for 1.5s to drain FIFO continuously.
+		 * At 115200 baud, ~14 KB/s max. GPS sends ~160-230 bytes/s
+		 * (NAV-PVT + NMEA + MON-HW response). The 64-byte FIFO overflows
+		 * with a single mdelay, so we must poll frequently.
+		 */
+		for (int t = 0; t < 150 && resp_n < (int)sizeof(resp) - 64; t++) {
+			mdelay(10);
+			int n = XUartPs_Recv(&GpsUart, &resp[resp_n], sizeof(resp) - resp_n);
+			resp_n += n;
+		}
+		printf("GPS MON-HW: collected %d bytes\n", resp_n);
+
+		/* Find MON-HW response (class=0x0A, id=0x09, len=60) in the stream */
+		for (int j = 0; j < resp_n - 67; j++) {
+			if (resp[j] == 0xB5 && resp[j+1] == 0x62 &&
+			    resp[j+2] == 0x0A && resp[j+3] == 0x09 &&
+			    resp[j+4] == 0x3C && resp[j+5] == 0x00) {
+				uint8_t *p = &resp[j+6]; /* payload start */
+				uint16_t noise = p[16] | (p[17] << 8);
+				uint16_t agc   = p[18] | (p[19] << 8);
+				uint8_t aStatus = p[20];
+				uint8_t aPower  = p[21];
+				uint8_t jamInd  = p[45];
+				const char *ast[] = {"INIT","DONTKNOW","OK","SHORT","OPEN"};
+				const char *apw[] = {"OFF","ON","DONTKNOW"};
+				printf("GPS MON-HW: aStatus=%s(%d) aPower=%s(%d) jamInd=%d noise=%d agc=%d\n",
+						aStatus < 5 ? ast[aStatus] : "?", aStatus,
+						aPower < 3 ? apw[aPower] : "?", aPower,
+						jamInd, noise, agc);
+				found = 1;
+				break;
+			}
+		}
+		if (!found)
+			printf("GPS MON-HW: response not found in stream\n");
+		{ uint8_t _fb[256]; while (XUartPs_Recv(&GpsUart, _fb, sizeof(_fb)) > 0); }
+	}
+
+	printf("**************************************************\n");
+	printf("*****GPS acquisition (before RFSoC clocks)*******\n");
+	printf("**************************************************\n");
+
+	gps_info info;
+	memset(&info, 0, sizeof(info));
+
+	/* Diagnostic: dump GPS AXI registers 101-110 */
+	printf("GPS AXI regs: ");
+	for (int i = 101; i <= 110; i++)
+		printf("[%d]=0x%08X ", i, AXI_REG_READ(axi_lite_addr, i * 4));
+	printf("\n");
+
+	int32_t val;
+	val = 0;
+	/*
+	 * Wait for GPS fix by reading AXI registers (populated by PL parser).
+	 * Do NOT send any UBX commands during this loop — they interfere with
+	 * the GPS UART stream and kill the periodic NAV-PVT output that the
+	 * PL parser needs.
+	 */
+	for (int gps_try = 0; gps_try < 180 && val == 0; gps_try++) {
+		for (int t = 0; t < 50 && val == 0; t++) {
+			val = gps_read_info_ubl(&info);
+			mdelay(20);
+		}
+		if (val == 0) {
+			printf("GPS regs:");
+			for (int r = 101; r <= 110; r++)
+				printf(" [%d]=0x%08X", r, AXI_REG_READ(axi_lite_addr, r * 4));
+			printf("\n");
+			printf("GPS waiting for fix... attempt %d/180, satellites=%d, fix_type=%d\n",
+					gps_try + 1, info.g_status.num_satellite,
+					info.g_status.gnss_fix_type);
+		}
+	}
+	int gps_locked = 0;  /* track GPS lock across RFSoC setup */
+	if (val == 0) {
+		printf("warning: GPS did not lock in 180s (pre-RFSoC phase)\n");
+		printf("Continuing with RFSoC setup — GPS will keep updating via PL parser\n");
+	} else {
+		gps_locked = 1;
+		printf("GPS locked successfully (pre-RFSoC)!\n");
+		printf("GPS_UTC:%4d-%02d-%02d,%02d:%02d:%02d,",
+				info.g_location.time_24h.year, info.g_location.time_24h.month,
+				info.g_location.time_24h.day, info.g_location.time_24h.hour,
+				info.g_location.time_24h.minute,
+				info.g_location.time_24h.second);
+		printf("Longitude=%0.3f,Latitude=%0.3f,Altitude:%0.3fm\n",
+				info.g_location.longitude_f_ubl, info.g_location.latitude_f_ubl,
+				info.g_location.height_sealevel_f);
+		printf("The number of satellites is %d\n",
+				info.g_status.num_satellite);
+
+		/* Save almanac/ephemeris to flash via UBX-UPD-SOS (Save-on-Shutdown).
+		 * This enables warm starts on future boots (~1-5s vs 26-30s cold start). */
+		{
+			u32 base = GpsUart.Config.BaseAddress;
+			uint8_t upd_sos_save[] = {
+				0xB5, 0x62, 0x09, 0x14, 0x04, 0x00,
+				0x00, 0x00, 0x00, 0x00,  /* cmd=0: create backup */
+				0x21, 0xEC              /* checksum fixed (was 0xCB) */
+			};
+			for (int j = 0; j < (int)sizeof(upd_sos_save); j++)
+				XUartPs_SendByte(base, upd_sos_save[j]);
+			mdelay(500);
+			printf("GPS: almanac/ephemeris saved to flash (UPD-SOS)\n");
+		}
+	}
+
+	gpio_set_value(LMK_REF_SELECT0, 0); //CLKIN0 EXTERNAL
+	gpio_set_value(LMK_REF_SELECT1, 0);
+	gpio_set_value(LMK_SYNC, 0);
+	printf("**************************************************\n");
+	printf("*********get fpga temp and ctrl pwm???????????***************\n");
+	printf("**************************************************\n");
+	Status = xadc_initial(XPAR_PSU_AMS_DEVICE_ID);
+	if (Status == 0) {
+		printf("Xadc Setup PASSED\r\n");
+	}
+	uint16_t temp;
+	xadc_read_temp(&temp);
+	printf("fpga temperature=%d\n", temp);
+	if (temp >= temp_thd && temp < temp_thd + 40) {
+		AXI_REG_WRITE(axi_lite_addr, 66 * 4, 5000 - (temp - temp_thd) * 125);
+	} else if (temp < temp_thd) {
+		AXI_REG_WRITE(axi_lite_addr, 66 * 4, 5000);
+	} else {
+		AXI_REG_WRITE(axi_lite_addr, 66 * 4, 0);
+	}
+	printf("**************************************************\n");
+	printf("***************config system clock?????????????????????****************\n");
+	printf("**************************************************\n");
+	val = iic_init(IIC_DEVICE_ID);
+	if (val == 0) {
+		printf("IIC Setup PASSED\r\n");
+		uint8_t iicdata[2];
+		for (int i = 0; i < sizeof(iicdata); i++) {
+			val = i2c_reg_read(0x50, i, &iicdata[i]);
+			mdelay(10);
+		}
+		auxdac = iicdata[0] | (iicdata[1] << 8);
+		printf("auxdac value read from eeprom %d\n", auxdac);
+		if (auxdac >= 2000 || auxdac < 1000)
+			auxdac = 1850;
+	}
+	auxdac = auxdac_update_register(&ad5683_spi, auxdac);
+	auxdac = auxdac_update_register(&ad5683_spi, auxdac);
+	printf("**************************************************\n");
+	printf("*****************setup Converter******************\n");
+	printf("**************************************************\n");
+	// comment out for test 571 and 572-577 
+	Status = main_rf();
+	for (int i = 0; i < 2; i++) {
+		change_baseSampleFreq(&RFdcInstPtr, i, FS_ADC[i]);
+		printf("RF_ID%d,DAC converter samplerate=%ldHz\n", i, FS_DAC[i]);
+		printf("RF_ID%d,ADC converter samplerate=%ldHz\n", i, FS_ADC[i]);
+		Status = ChangeSampleFreq(&RFdcInstPtr, i, refclk, sample_rate[i]);
+	}
+	AXI_REG_WRITE(axi_lite_addr, 28 * 4, 0); 					//int_dec_value
+	AXI_REG_WRITE(axi_lite_addr, 3 * 4, sample_rate[0]); 		//sample_1pps
+	AXI_REG_WRITE(axi_lite_addr, 29 * 4, sample_rate[0] / 4); 	//clock_1pps
+	AXI_REG_WRITE(axi_lite_addr, 88 * 4, 0); 					//int_dec_value
+	AXI_REG_WRITE(axi_lite_addr, 81 * 4, sample_rate[0]); 		//sample_1pps
+	//set yunsdr axi lite
+	printf("**************************************************\n");
+	printf("***************set yunsdr axi lite****************\n");
+	printf("**************************************************\n");
+	val_out = AXI_REG_READ(axi_lite_addr, 0);
+	printf("The SDR model is %d(2x2) rev V3!\n", val_out & 0xFFFF);
+	val_out = AXI_REG_READ(axi_lite_addr, 98 * 4);
+	printf("The FPGA firmware version=0x%8x\n", val_out);
+	val_out = AXI_REG_READ(axi_lite_addr, 99 * 4);
+	printf("The fw lasted build at %02x:%02x:%02x\n", val_out >> 16 & 0xff,
+			val_out >> 8 & 0xff, val_out & 0xff);
+	printf("The sw lasted build at %s %s\n", __TIME__, __DATE__);
+	AXI_REG_WRITE(axi_lite_addr, 2 * 4, 0);			//pps_disable
+	AXI_REG_WRITE(axi_lite_addr, 11 * 4, 0); 		//rx_nots
+	//	AXI_REG_WRITE(axi_lite_addr, 62 * 4, 0x0);  //freeze
+	//	AXI_REG_WRITE(axi_lite_addr, 62 * 4, 0xF);  //freeze
+	//	AXI_REG_WRITE(axi_lite_addr, 27 * 4, 1);	//rx_ramp
+	for (int i = 0; i < 2; i++) {
+		//set yunsdr axi lite
+		AXI_REG_WRITE(axi_lite_addr, i == 0 ? 65 * 4 : 68 * 4, 0);
+		mdelay(1);
+		AXI_REG_WRITE(axi_lite_addr, i == 0 ? 65 * 4 : 68 * 4, 1);
+		mdelay(1);
+		AXI_REG_WRITE(axi_lite_addr, i == 0 ? 65 * 4 : 68 * 4, 0);
+		printf("RFID%d,The MAX sample rate is %d Hz\n", i,
+				(uint32_t) (FS_ADC[i] / 5));
+		printf("RFID%d,The sample rate is %d Hz\n", i,
+				AXI_REG_READ(axi_lite_addr, i == 0 ? 3 * 4 : 81 * 4));
+		AXI_REG_WRITE(axi_lite_addr, i == 0 ? 48 * 4 : 69 * 4, 1024 * 1024
+				* 1000
+		);
+		printf("RFID%d,The rx buffer size is %d Byte\n", i,
+				AXI_REG_READ(axi_lite_addr, i == 0 ? 48 * 4 : 69 * 4));
+		AXI_REG_WRITE(axi_lite_addr, i == 0 ? 10 * 4 : 67 * 4, 1); 	//tx_reset
+//		AXI_REG_WRITE(axi_lite_addr, i == 0 ? 7 * 4 : 84 * 4, 0);	//rx_reset
+//		AXI_REG_WRITE(axi_lite_addr, i == 0 ? 6 * 4 : 83 * 4, 4096);//rx_length
+//		AXI_REG_WRITE(axi_lite_addr, i == 0 ? 4 * 4 : 82 * 4, 0x3); //rx_chan_en
+//		AXI_REG_WRITE(axi_lite_addr, i == 0 ? 7 * 4 : 84 * 4, 1);	//rx_reset
+//		AXI_REG_WRITE(axi_lite_addr, i == 0 ? 1 * 4 : 80 * 4, 1); //mtime_start
+	}
+	Status = intr_inital();
+	if (Status == 0) {
+		printf("ScuGic Interrupt Setup PASSED\n");
+	}
+	val = AXI_REG_READ(axi_lite_addr, 31 * 4);
+	while ((val & 0x1) != 0x1) {
+		printf("PCIE linkup failed!");
+		xadc_read_temp(&temp);
+		printf("; temp=%d\n", temp);
+		mdelay(1000);
+		val = AXI_REG_READ(axi_lite_addr, 31 * 4);
+	}
+	printf("IQX8400 PCIE link status=0x%x, successful\n", val);
+	val = AXI_REG_READ(axi_lite_addr, 30 * 4);
+	while (val != 1) {
+		printf("PL DDR4 initial failed!val=%d", val);
+		xadc_read_temp(&temp);
+		printf(" temp=%d\n", temp);
+		mdelay(1000);
+		val = AXI_REG_READ(axi_lite_addr, 30 * 4);
+	}
+	printf("PL DDR4 initial successful!\n");
+	printf("IQX8400 initial successful!\n");
+	AXI_REG_WRITE(axi_lite_addr, 30 * 4, 1); 	//config done
+	if (ref_ext_en == 0)
+		printf("REF_SELECT=VCTCXO internal clkin2\n");
+	else if (ref_ext_en == 1)
+		printf("REF_SELECT=SATA external clkin1\n");
+	else if (ref_ext_en == 2)
+		printf("REF_SELECT=JA1 external clkin0\n");
+	else if (ref_ext_en == 3)
+		printf("Warning:REF_SELECT=VCXO clock!!!\n");
+	xadc_read_temp(&temp);
+	printf("fpga temperature=%d\n", temp);
+	
+	/*
+	 * Post-RFSoC GPS check: if GPS didn't lock pre-RFSoC, try again
+	 * with a shorter timeout (RFSoC clocks are now running).
+	 * If it already locked, just verify it's still tracking.
+	 */
+	printf("**GPS post-RFSoC check**\n");
+	memset(&info, 0, sizeof(info));
+	if (!gps_locked) {
+		/* GPS didn't lock before RFSoC — retry with 60s timeout */
+		printf("GPS: retrying fix with RFSoC clocks running (60s)...\n");
+		val = 0;
+		for (int gps_try = 0; gps_try < 60 && val == 0; gps_try++) {
+			for (int t = 0; t < 50 && val == 0; t++) {
+				val = gps_read_info_ubl(&info);
+				mdelay(20);
+			}
+			if (val == 0) {
+				printf("GPS regs:");
+				for (int r = 101; r <= 110; r++)
+					printf(" [%d]=0x%08X", r, AXI_REG_READ(axi_lite_addr, r * 4));
+				printf("\n");
+				printf("GPS waiting for fix... attempt %d/60 (post-RFSoC), sats=%d, fix=%d\n",
+						gps_try + 1, info.g_status.num_satellite,
+						info.g_status.gnss_fix_type);
+			}
+		}
+		if (val == 0)
+			printf("warning: GPS still unlocked after post-RFSoC retry\n");
+		else {
+			gps_locked = 1;
+			printf("GPS locked (post-RFSoC)!\n");
+			/* Save almanac/ephemeris to flash — same as pre-RFSoC path */
+			{
+				u32 base = GpsUart.Config.BaseAddress;
+				uint8_t upd_sos_save[] = {
+					0xB5, 0x62, 0x09, 0x14, 0x04, 0x00,
+					0x00, 0x00, 0x00, 0x00,  /* cmd=0: create backup */
+					0x21, 0xEC
+				};
+				for (int j = 0; j < (int)sizeof(upd_sos_save); j++)
+					XUartPs_SendByte(base, upd_sos_save[j]);
+				mdelay(500);
+				printf("GPS: almanac/ephemeris saved to flash (UPD-SOS, post-RFSoC)\n");
+			}
+		}
+	}
+	if (gps_locked || info.g_status.gnss_fix_type >= 2) {
+		printf("GPS_UTC:%4d-%02d-%02d,%02d:%02d:%02d,",
+				info.g_location.time_24h.year, info.g_location.time_24h.month,
+				info.g_location.time_24h.day, info.g_location.time_24h.hour,
+				info.g_location.time_24h.minute,
+				info.g_location.time_24h.second);
+		printf("Longitude=%0.3f,Latitude=%0.3f,Altitude:%0.3fm\n",
+				info.g_location.longitude_f_ubl, info.g_location.latitude_f_ubl,
+				info.g_location.height_sealevel_f);
+		printf("The number of satellites is %d\n",
+				info.g_status.num_satellite);
+	}
+	XTime tEnd, tCur;
+	int time_flag = 0;
+	int j;
+	while (1) {
+		switch (fsm) {
+		case IDEL:
+			if (!time_flag) {
+				XTime_GetTime(&tCur);
+				time_flag = 1;
+			} else {
+				XTime_GetTime(&tEnd);
+				if ((tEnd - tCur) >= COUNTS_PER_SECOND) {
+					printf("\ntng was here ex\n");
+					printf("\nrx over:");
+					printf("%d,", AXI_REG_READ(axi_lite_addr, 36 * 4));
+					printf("%d,", AXI_REG_READ(axi_lite_addr, 37 * 4));
+					printf(";rx count(MB):");
+					printf("%.2f,",
+							(double) AXI_REG_READ(axi_lite_addr, 44 * 4) / 1024
+									/ 1024 * 32);
+					printf("%.2f,",
+							(double) AXI_REG_READ(axi_lite_addr, 45 * 4) / 1024
+									/ 1024 * 32);
+					printf("tx under:");
+					for (j = 1; j <= 4; j++)
+						printf("%d, ",
+								AXI_REG_READ(axi_lite_addr, (31 + j) * 4));
+					printf("; tx over:");
+					for (j = 1; j <= 4; j++)
+						printf("%d,",
+								AXI_REG_READ(axi_lite_addr, (17 + j) * 4));
+					printf("; tx count(MB):");
+					for (j = 1; j <= 4; j++)
+						printf("%.2f,",
+								(double) AXI_REG_READ(axi_lite_addr,
+										(39 + j) * 4) / 1024 / 1024);
+					xadc_read_temp(&temp);
+					printf("; fpga temp=%d", temp);
+					if (temp >= temp_thd && temp < temp_thd + 40) {
+						AXI_REG_WRITE(axi_lite_addr, 66 * 4,
+								5000 - (temp - temp_thd) * 125);
+					} else if (temp < temp_thd) {
+						AXI_REG_WRITE(axi_lite_addr, 66 * 4, 5000);
+					} else {
+						AXI_REG_WRITE(axi_lite_addr, 66 * 4, 0);
+					}
+					val = AXI_REG_READ(axi_lite_addr, 31 * 4);
+					if ((val & 0x1) != 1) {
+						printf("; PCIE linkup failed!");
+					}
+					val = AXI_REG_READ(axi_lite_addr, 30 * 4);
+					if ((val & 0x1) != 1) {
+						printf("; PL DDR4 initial failed!");
+					}
+					printf("; adc_over_volt=0x%0x; %d",
+							AXI_REG_READ(axi_lite_addr, 9 * 4),
+							AXI_REG_READ(axi_lite_addr, 66 * 4));
+					printf("\n");
+					/* GPS AXI register dump */
+					printf("GPS regs:");
+					for (j = 101; j <= 110; j++)
+						printf(" [%d]=0x%08X", j, AXI_REG_READ(axi_lite_addr, j * 4));
+					printf("\n");
+					val = gps_read_info_ubl(&info);
+					printf("GPS: fix=%d sats=%d lat=%0.5f lon=%0.5f alt=%0.1fm\n",
+							info.g_status.gnss_fix_type,
+							info.g_status.num_satellite,
+							info.g_location.latitude_f_ubl,
+							info.g_location.longitude_f_ubl,
+							info.g_location.height_sealevel_f);
+					if (val) {
+						printf("GPS_UTC:%4d-%02d-%02d,%02d:%02d:%02d,",
+								info.g_location.time_24h.year,
+								info.g_location.time_24h.month,
+								info.g_location.time_24h.day,
+								info.g_location.time_24h.hour,
+								info.g_location.time_24h.minute,
+								info.g_location.time_24h.second);
+						printf("Longitude=%0.3f,Latitude=%0.3f,Altitude:%0.3fm",
+								info.g_location.longitude_f_ubl,
+								info.g_location.latitude_f_ubl,
+								info.g_location.height_sealevel_f);
+						printf("The number of satellites is %d",
+								info.g_status.num_satellite);
+					}
+					/* 1PPS - verify PL-generated 1PPS is active (Mode 0) */
+					printf("1PPS: mode=%u sample_1pps=%u sample_cnt=%u\n",
+						AXI_REG_READ(axi_lite_addr, 2 * 4),
+						AXI_REG_READ(axi_lite_addr, 3 * 4),
+						AXI_REG_READ(axi_lite_addr, 14 * 4));
+					/* 1PPS end */
+					time_flag = 0;
+				}
+			}
+			break;
+		case CMD_IRQ:
+			intr_irq_proc(intr_cmd_param,&fsm);
+			break;
+		default:
+			break;
+		}
+	}
+	return XRFDC_SUCCESS;
+}
